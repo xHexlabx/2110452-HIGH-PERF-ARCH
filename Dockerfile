@@ -3,11 +3,14 @@ FROM gcc:13 AS builder
 WORKDIR /build
 COPY src ./src
 # -march=znver1 targets the Ryzen 5 2600 grading machine explicitly.
+# -static-libgcc / -static-libstdc++ bake those runtimes into the binary
+# so the runtime image only needs libgomp (for OpenMP).
 RUN g++ -O3 -march=znver1 -mtune=znver1 \
         -funroll-loops -flto \
         -fopenmp -std=c++20 -Wall \
         src/main.cpp src/graph.cpp src/reducer.cpp src/heuristic.cpp src/bnb.cpp \
-        -o /solver
+        -o /solver \
+        -static-libgcc -static-libstdc++
 
 # ---------- runtime ----------
 FROM debian:bookworm-slim

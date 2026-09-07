@@ -28,13 +28,16 @@ void write_solution(const std::string& path, const BitSet& S, int n) {
     out << buf;
 }
 
-// Size-aware heuristic budget for one component.
+// Size-aware heuristic budget for one component. Medium-n (roughly 128 to
+// 2048) gets a much larger slice than before: B&B's LB is too loose on
+// grid-like graphs to close the γ+1 gap within the grading budget, so the
+// diversification loop is where the actual improvement happens.
 double heuristic_budget_for(int n) {
     if (n <= 32)       return 0.05;
-    if (n <= 128)      return 0.3;
-    if (n <= 512)      return 1.5;
-    if (n <= 2048)     return 4.0;
-    return 8.0;
+    if (n <= 128)      return 0.5;
+    if (n <= 512)      return 30.0;
+    if (n <= 2048)     return 60.0;
+    return 30.0;
 }
 
 } // namespace

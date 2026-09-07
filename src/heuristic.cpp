@@ -1,8 +1,11 @@
 #include "heuristic.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <mutex>
 #include <numeric>
+#include <queue>
 #include <random>
 #include <vector>
 
@@ -163,9 +166,327 @@ bool try_swap_improve(const Graph& g, BitSet& S, const BitSet* forced,
     return improved_any;
 }
 
+// ---------- 2-for-1 swap (drop 2, add 1) ----------------------------------
+//
+// For each pair (v1, v2) ⊂ S with neither forced, compute the set of
+// vertices that would become uncovered if both were removed. A single
+// replacement w exists iff ⋂_{u ∈ uncov} N[u] contains any non-excluded
+// vertex outside S (and ≠ v1, v2). This is a move that neither 1-remove
+// nor 1-swap can produce: both intermediate removals are individually
+// illegal, but the joint removal + single add net to −1.
+
+bool try_2for1_improve(const Graph& g, BitSet& S,
+                       const BitSet* forced, const BitSet* excluded) {
+    auto cnt = compute_dominator_counts(g, S);
+    std::vector<int> movable;
+    movable.reserve(64);
+    S.for_each_set([&](int v) {
+        if (!forced || !forced->test(v)) movable.push_back(v);
+    });
+    const int n = g.n;
+    BitSet uncov(n);
+    BitSet candidates(n);
+
+    for (size_t i = 0; i < movable.size(); ++i) {
+        int v1 = movable[i];
+        BitSetView N1 = g.closed_nbhd[v1];
+        for (size_t j = i + 1; j < movable.size(); ++j) {
+            int v2 = movable[j];
+            BitSetView N2 = g.closed_nbhd[v2];
+
+            uncov.clear();
+            // Iterate N[v1] ∪ N[v2]; mark u as uncov iff cnt[u] - (u∈N[v1])
+            // - (u∈N[v2]) reaches 0 after the double removal.
+            for (int w = 0; w < N1.nw; ++w) {
+                uint64_t bits = N1.data[w] | N2.data[w];
+                while (bits) {
+                    int b = __builtin_ctzll(bits);
+                    int u = w * 64 + b;
+                    int dec = (int)(((N1.data[w] >> b) & 1ULL) +
+                                    ((N2.data[w] >> b) & 1ULL));
+                    if (cnt[u] - dec == 0) uncov.set(u);
+                    bits &= bits - 1ULL;
+                }
+            }
+
+            if (uncov.none()) {
+                // Jointly redundant: strictly shouldn't happen after
+                // local_search_remove, but fall through and drop both.
+                remove_vertex(g, v1, S, cnt);
+                remove_vertex(g, v2, S, cnt);
+                return true;
+            }
+
+            candidates = g.all_mask;
+            uncov.for_each_set_until([&](int u) {
+                candidates &= g.closed_nbhd[u];
+                return candidates.any();
+            });
+            if (candidates.none()) continue;
+            candidates.and_not(S);
+            candidates.reset(v1);
+            candidates.reset(v2);
+            if (excluded) candidates.and_not(*excluded);
+            if (candidates.none()) continue;
+
+            int w = candidates.first_set();
+            remove_vertex(g, v1, S, cnt);
+            remove_vertex(g, v2, S, cnt);
+            add_vertex(g, w, S, cnt);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------- 3-for-2 swap (drop 3, add 2) ----------------------------------
+//
+// Strictly more powerful than 2-for-1: permits pairs (v1, v2) whose joint
+// uncov is too large for a single w, but that a pair (w1, w2) can jointly
+// cover after introducing a third sacrifice v3. The net size change is −1.
+//
+// Enumeration: O(|S|³) triples, but we gate on n and prune triples whose
+// uncov exceeds twice the graph's max-degree-plus-one (no pair of w's can
+// cover more than that). For medium-n grids this is the swap that closes
+// the gap from γ+1 to γ.
+
+bool try_3for2_improve(const Graph& g, BitSet& S,
+                       const BitSet* forced, const BitSet* excluded) {
+    const int n = g.n;
+    if (n < 6) return false;
+
+    auto cnt = compute_dominator_counts(g, S);
+    std::vector<int> movable;
+    S.for_each_set([&](int v) {
+        if (!forced || !forced->test(v)) movable.push_back(v);
+    });
+    if (movable.size() < 3) return false;
+
+    // Upper bound on any single closed neighbourhood, restricted to allowed
+    // candidates. Used to prune triples whose uncov can't possibly be
+    // covered by a pair.
+    int max_cov = 1;
+    for (int v = 0; v < n; ++v) {
+        if (excluded && excluded->test(v)) continue;
+        int c = g.closed_nbhd[v].count();
+        if (c > max_cov) max_cov = c;
+    }
+    const int max_pair_cov = 2 * max_cov;
+
+    BitSet uncov(n);
+    BitSet w1_cands(n);
+    BitSet w2_cands(n);
+    BitSet uncov_rem(n);
+
+    for (size_t a = 0; a < movable.size(); ++a) {
+        int v1 = movable[a];
+        BitSetView N1 = g.closed_nbhd[v1];
+        for (size_t b = a + 1; b < movable.size(); ++b) {
+            int v2 = movable[b];
+            BitSetView N2 = g.closed_nbhd[v2];
+            for (size_t c = b + 1; c < movable.size(); ++c) {
+                int v3 = movable[c];
+                BitSetView N3 = g.closed_nbhd[v3];
+
+                uncov.clear();
+                for (int w = 0; w < N1.nw; ++w) {
+                    uint64_t bits = N1.data[w] | N2.data[w] | N3.data[w];
+                    while (bits) {
+                        int bi = __builtin_ctzll(bits);
+                        int u = w * 64 + bi;
+                        int dec = (int)(((N1.data[w] >> bi) & 1ULL) +
+                                        ((N2.data[w] >> bi) & 1ULL) +
+                                        ((N3.data[w] >> bi) & 1ULL));
+                        if (cnt[u] - dec == 0) uncov.set(u);
+                        bits &= bits - 1ULL;
+                    }
+                }
+
+                int u_count = uncov.count();
+                if (u_count > max_pair_cov) continue;
+
+                if (u_count == 0) {
+                    // 3-for-0: shouldn't survive 1-remove, but drop all three.
+                    remove_vertex(g, v1, S, cnt);
+                    remove_vertex(g, v2, S, cnt);
+                    remove_vertex(g, v3, S, cnt);
+                    return true;
+                }
+
+                // w1 candidates: any vertex covering at least one u ∈ uncov.
+                w1_cands.clear();
+                uncov.for_each_set([&](int u) {
+                    w1_cands |= g.closed_nbhd[u];
+                });
+                w1_cands.and_not(S);
+                w1_cands.reset(v1);
+                w1_cands.reset(v2);
+                w1_cands.reset(v3);
+                if (excluded) w1_cands.and_not(*excluded);
+                if (w1_cands.none()) continue;
+
+                int found_w1 = -1, found_w2 = -1;
+                bool found_3for1 = false;
+                w1_cands.for_each_set_until([&](int w1) {
+                    uncov_rem = uncov;
+                    uncov_rem.and_not(g.closed_nbhd[w1]);
+                    if (uncov_rem.none()) {
+                        found_w1 = w1;
+                        found_w2 = -1;
+                        found_3for1 = true;
+                        return false;
+                    }
+                    w2_cands = g.all_mask;
+                    uncov_rem.for_each_set_until([&](int u) {
+                        w2_cands &= g.closed_nbhd[u];
+                        return w2_cands.any();
+                    });
+                    if (w2_cands.none()) return true;
+                    w2_cands.and_not(S);
+                    w2_cands.reset(v1);
+                    w2_cands.reset(v2);
+                    w2_cands.reset(v3);
+                    w2_cands.reset(w1);
+                    if (excluded) w2_cands.and_not(*excluded);
+                    if (w2_cands.none()) return true;
+                    found_w1 = w1;
+                    found_w2 = w2_cands.first_set();
+                    return false;
+                });
+
+                if (found_w1 >= 0) {
+                    remove_vertex(g, v1, S, cnt);
+                    remove_vertex(g, v2, S, cnt);
+                    remove_vertex(g, v3, S, cnt);
+                    add_vertex(g, found_w1, S, cnt);
+                    if (!found_3for1 && found_w2 >= 0)
+                        add_vertex(g, found_w2, S, cnt);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---------- Regional destroy + greedy repair ------------------------------
+//
+// Pick a BFS ball of radius `radius` around a random seed, clear every
+// non-forced S-vertex inside, then rebuild coverage greedily. Regional
+// holes give greedy a chance to try different local patterns than the
+// one the solution has been optimising around. On grid-like graphs this
+// is strictly more effective than the uniform-random perturb, which
+// scatters the holes and lets the existing pattern re-seal around them.
+
+static void regional_destroy_repair(const Graph& g, BitSet& S,
+                                    std::mt19937& rng, int radius,
+                                    const BitSet* forced,
+                                    const BitSet* excluded) {
+    const int n = g.n;
+    if (n == 0) return;
+
+    int seed = (int)(rng() % (uint32_t)n);
+    std::vector<int> dist(n, -1);
+    std::queue<int> q;
+    dist[seed] = 0;
+    q.push(seed);
+    while (!q.empty()) {
+        int v = q.front();
+        q.pop();
+        if (dist[v] >= radius) continue;
+        for (int u : g.adj[v]) {
+            if (dist[u] == -1) {
+                dist[u] = dist[v] + 1;
+                q.push(u);
+            }
+        }
+    }
+
+    for (int v = 0; v < n; ++v) {
+        if (dist[v] < 0) continue;
+        if (!S.test(v)) continue;
+        if (forced && forced->test(v)) continue;
+        S.reset(v);
+    }
+
+    BitSet dominated(n);
+    S.for_each_set([&](int v) { dominated |= g.closed_nbhd[v]; });
+    BitSet uncovered = g.all_mask;
+    uncovered.and_not(dominated);
+
+    while (uncovered.any()) {
+        int best_v = -1, best_gain = 0;
+        for (int v = 0; v < n; ++v) {
+            if (S.test(v)) continue;
+            if (excluded && excluded->test(v)) continue;
+            int gain = g.closed_nbhd[v].and_popcount(uncovered);
+            if (gain > best_gain) { best_gain = gain; best_v = v; }
+        }
+        if (best_v < 0) {
+            for (int v = 0; v < n; ++v) {
+                if (S.test(v)) continue;
+                int gain = g.closed_nbhd[v].and_popcount(uncovered);
+                if (gain > best_gain) { best_gain = gain; best_v = v; }
+            }
+            if (best_v < 0) break;
+        }
+        S.set(best_v);
+        uncovered.and_not(g.closed_nbhd[best_v]);
+    }
+}
+
 // ---------- Randomised restart loop ---------------------------------------
 
-// Perturb: remove K random vertices from S, then greedily rebuild.
+// Randomised greedy rebuild (GRASP-style α-greedy). At each step we pick
+// uniformly from vertices whose gain on the current uncovered set is at
+// least ⌈alpha · best_gain⌉. alpha=1.0 reduces to strict max; alpha≈0.7
+// gives substantial diversification, which is what lets the portfolio
+// escape the basin the deterministic greedy collapses to.
+static void randomized_greedy_fill(const Graph& g, BitSet& S,
+                                   BitSet& uncovered,
+                                   double alpha, std::mt19937& rng,
+                                   const BitSet* excluded) {
+    const int n = g.n;
+    std::vector<int> rcl;
+    rcl.reserve(64);
+    while (uncovered.any()) {
+        int best_gain = 0;
+        for (int v = 0; v < n; ++v) {
+            if (S.test(v)) continue;
+            if (excluded && excluded->test(v)) continue;
+            int gain = g.closed_nbhd[v].and_popcount(uncovered);
+            if (gain > best_gain) best_gain = gain;
+        }
+        bool ignore_excluded = false;
+        if (best_gain == 0) {
+            for (int v = 0; v < n; ++v) {
+                if (S.test(v)) continue;
+                int gain = g.closed_nbhd[v].and_popcount(uncovered);
+                if (gain > best_gain) best_gain = gain;
+            }
+            if (best_gain == 0) break;
+            ignore_excluded = true;
+        }
+        int threshold = (int)std::max(1.0, std::ceil((double)best_gain * alpha));
+        rcl.clear();
+        for (int v = 0; v < n; ++v) {
+            if (S.test(v)) continue;
+            if (!ignore_excluded && excluded && excluded->test(v)) continue;
+            int gain = g.closed_nbhd[v].and_popcount(uncovered);
+            if (gain >= threshold) rcl.push_back(v);
+        }
+        if (rcl.empty()) break;
+        int pick = rcl[(std::size_t)(rng() % (uint32_t)rcl.size())];
+        S.set(pick);
+        uncovered.and_not(g.closed_nbhd[pick]);
+    }
+}
+
+// Perturb: remove K random vertices from S, then greedily rebuild. The
+// rebuild phase uses α ∈ {0.7, 0.85, 1.0} drawn uniformly per invocation
+// — stochastic tie-breaking is what lets parallel threads reach distinct
+// basins, and occasional slightly-suboptimal picks help the solution
+// escape a single-γ-off ceiling.
 static void perturb_and_rebuild(const Graph& g, BitSet& S, std::mt19937& rng,
                                 int k, const BitSet* forced,
                                 const BitSet* excluded) {
@@ -179,29 +500,12 @@ static void perturb_and_rebuild(const Graph& g, BitSet& S, std::mt19937& rng,
 
     BitSet dominated(g.n);
     S.for_each_set([&](int v) { dominated |= g.closed_nbhd[v]; });
-
     BitSet uncovered = g.all_mask;
     uncovered.and_not(dominated);
-    while (uncovered.any()) {
-        int best_v = -1, best_gain = 0;
-        for (int v = 0; v < g.n; ++v) {
-            if (S.test(v)) continue;
-            if (excluded && excluded->test(v)) continue;
-            int gain = g.closed_nbhd[v].and_popcount(uncovered);
-            if (gain > best_gain) { best_gain = gain; best_v = v; }
-        }
-        if (best_v < 0) {
-            // Fallback: ignore excluded to keep the rebuild valid.
-            for (int v = 0; v < g.n; ++v) {
-                if (S.test(v)) continue;
-                int gain = g.closed_nbhd[v].and_popcount(uncovered);
-                if (gain > best_gain) { best_gain = gain; best_v = v; }
-            }
-            if (best_v < 0) break;
-        }
-        S.set(best_v);
-        uncovered.and_not(g.closed_nbhd[best_v]);
-    }
+
+    static const double alphas[] = {0.70, 0.85, 1.00};
+    double alpha = alphas[rng() % 3];
+    randomized_greedy_fill(g, S, uncovered, alpha, rng, excluded);
 }
 
 BitSet heuristic_pipeline(const Graph& g, const Timer& t, double budget_sec,
@@ -210,9 +514,28 @@ BitSet heuristic_pipeline(const Graph& g, const Timer& t, double budget_sec,
 
     BitSet best = greedy_dominating_set(g, forced, excluded);
     local_search_remove(g, best, forced);
-    while (try_swap_improve(g, best, forced, excluded)) {
-        local_search_remove(g, best, forced);
-        if (t.elapsed() >= deadline) return best;
+    // Size-gate the O(|S|³) 3-for-2 enumeration. On n=300 grids with |S|≈90,
+    // one pass is ~700k triples × small per-triple work — tens of ms per pass.
+    const bool allow_3for2 = (g.n <= 600);
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        while (try_swap_improve(g, best, forced, excluded)) {
+            local_search_remove(g, best, forced);
+            progress = true;
+            if (t.elapsed() >= deadline) return best;
+        }
+        if (try_2for1_improve(g, best, forced, excluded)) {
+            local_search_remove(g, best, forced);
+            progress = true;
+            if (t.elapsed() >= deadline) return best;
+            continue;
+        }
+        if (allow_3for2 && try_3for2_improve(g, best, forced, excluded)) {
+            local_search_remove(g, best, forced);
+            progress = true;
+            if (t.elapsed() >= deadline) return best;
+        }
     }
 
     // Portfolio: diversify via parallel restarts. Each thread runs its
@@ -250,10 +573,38 @@ BitSet heuristic_pipeline(const Graph& g, const Timer& t, double budget_sec,
 
         while (t.elapsed() < deadline && no_improve < patience_each) {
             BitSet candidate = local_best;
-            perturb_and_rebuild(g, candidate, local_rng, k, forced, excluded);
+            // Alternate between scattered perturbation and regional destroy:
+            // regional is strictly better on grid-like graphs (clustered
+            // holes break up repeating patterns), scattered is better on
+            // random / irregular graphs. 1-in-2 coin keeps both in rotation.
+            bool use_regional = ((local_rng() & 1u) == 0);
+            if (use_regional && g.n >= 60) {
+                // Radius ≈ √(k) so the ball holds ~k vertices on 2D-like graphs.
+                int radius = std::max(1, (int)std::lround(std::sqrt((double)k)));
+                radius = std::min(radius, 4);
+                regional_destroy_repair(g, candidate, local_rng, radius,
+                                        forced, excluded);
+            } else {
+                perturb_and_rebuild(g, candidate, local_rng, k, forced, excluded);
+            }
             local_search_remove(g, candidate, forced);
-            if (try_swap_improve(g, candidate, forced, excluded))
-                local_search_remove(g, candidate, forced);
+            bool cand_progress = true;
+            while (cand_progress) {
+                cand_progress = false;
+                if (try_swap_improve(g, candidate, forced, excluded)) {
+                    local_search_remove(g, candidate, forced);
+                    cand_progress = true;
+                }
+                if (try_2for1_improve(g, candidate, forced, excluded)) {
+                    local_search_remove(g, candidate, forced);
+                    cand_progress = true;
+                    continue;
+                }
+                if (allow_3for2 && try_3for2_improve(g, candidate, forced, excluded)) {
+                    local_search_remove(g, candidate, forced);
+                    cand_progress = true;
+                }
+            }
 
             if (candidate.count() < local_best.count() &&
                 g.is_valid_solution(candidate)) {

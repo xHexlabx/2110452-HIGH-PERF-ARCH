@@ -2,8 +2,8 @@ name: Build and push Docker image
 
 on:
   push:
-    branches: [ main ]
-  workflow_dispatch:   # lets you trigger manually from the Actions tab
+    branches: [main]
+  workflow_dispatch: # lets you trigger manually from the Actions tab
 
 jobs:
   build-and-push:
