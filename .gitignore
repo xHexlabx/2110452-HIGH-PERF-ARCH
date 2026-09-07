@@ -1,0 +1,31 @@
+# Python virtualenvs / bytecode
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Compiled experiment binaries (kept unanchored: they appear per-subdirectory)
+*.o
+*.out
+*.exe
+/vectorization/experiment
+
+# Archives (sources are committed unpacked, e.g. vectorization/ruffblitz_testcases/)
+*.zip
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Claude Code project state
+.claude/
+
+# Local scratch
+*.log
+core.*

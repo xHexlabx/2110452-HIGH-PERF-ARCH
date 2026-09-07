@@ -1,0 +1,64 @@
+# ---------- Build outputs ----------
+/solver
+/solver-debug
+/solver-asan
+/solver-v1
+/solver-v2
+/solver-v3
+/solver-v4
+/validator
+/brute_force
+
+# Object & intermediate files
+*.o
+*.obj
+*.lo
+*.slo
+*.la
+*.lai
+*.a
+*.lib
+*.ilk
+*.pdb
+*.d
+*.dwo
+*.gch
+*.pch
+
+# Compiled libraries / executables
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+
+# Fortran (inherited from starter .gitignore)
+*.mod
+*.smod
+
+# ---------- Editor / IDE ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- OS noise ----------
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# ---------- Python bytecode (for test generators) ----------
+__pycache__/
+*.pyc
+*.pyo
+
+# ---------- Claude Code project state ----------
+.claude/
+
+# ---------- Local scratch ----------
+/tmp/
+*.log
+core.*
